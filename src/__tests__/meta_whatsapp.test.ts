@@ -96,6 +96,24 @@ describe('Meta WhatsApp Cloud API Client & Services (Phase 3B)', () => {
       expect(payload.template.components).toHaveLength(1)
     })
 
+    it('includes the Messaging account when provided', () => {
+      const payload = buildWhatsAppTemplatePayload(
+        '081234567890',
+        'jki_christmas_ticket',
+        'id',
+        [],
+        ' 1091323550351284 '
+      )
+
+      expect(payload.messaging_account_id).toBe('1091323550351284')
+    })
+
+    it('omits the Messaging account when it is not configured', () => {
+      const payload = buildWhatsAppTemplatePayload('081234567890', 'jki_christmas_ticket', 'id')
+
+      expect(payload.messaging_account_id).toBeUndefined()
+    })
+
     it('rejects invalid or empty template names', () => {
       expect(() => buildWhatsAppTemplatePayload('08123456789', '', 'id')).toThrow(
         /Template name cannot be empty/

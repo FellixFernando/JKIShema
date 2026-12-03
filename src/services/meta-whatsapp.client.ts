@@ -150,6 +150,11 @@ export interface WhatsAppTemplatePayload {
   recipient_type: 'individual'
   to: string
   type: 'template'
+  /**
+   * Selects the Messaging account that owns the template and billing when the
+   * token can access more than one Messaging account for the phone number.
+   */
+  messaging_account_id?: string
   template: {
     name: string
     language: {
@@ -169,7 +174,8 @@ export function buildWhatsAppTemplatePayload(
   to: string,
   templateName: string,
   languageCode: string,
-  components?: WhatsAppTemplateComponent[]
+  components?: WhatsAppTemplateComponent[],
+  messagingAccountId?: string
 ): WhatsAppTemplatePayload {
   if (!templateName || !templateName.trim()) {
     throw new Error('Template name cannot be empty.')
@@ -185,6 +191,9 @@ export function buildWhatsAppTemplatePayload(
     recipient_type: 'individual',
     to: normalizedTo,
     type: 'template',
+    ...(messagingAccountId && messagingAccountId.trim()
+      ? { messaging_account_id: messagingAccountId.trim() }
+      : {}),
     template: {
       name: templateName.trim(),
       language: {

@@ -92,7 +92,8 @@ export function buildVerifiedTestTemplatePayload(
           },
         ],
       },
-    ]
+    ],
+    VERIFIED_META_TEST_CONFIG.wabaId
   )
 }
 

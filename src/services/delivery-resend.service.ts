@@ -338,7 +338,8 @@ export async function executeManualResend(
             },
           ],
         },
-      ]
+      ],
+      process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
     )
 
     // Send Template Message

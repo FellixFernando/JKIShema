@@ -506,7 +506,8 @@ export async function deliverParticipantTicket(
           },
         ],
       },
-    ]
+    ],
+    process.env.WHATSAPP_BUSINESS_ACCOUNT_ID
   )
 
   // 7. Dispatch Template Message to Meta
