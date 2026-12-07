@@ -17,25 +17,24 @@ const fakeDb: any = {
       participants.filter((p) =>
         where?.status?.in ? where.status.in.includes(p.status) : true
       ).length,
-    findFirst: async ({ where }: any) =>
-      participants.find((p) => {
-        if (where.full_name && p.full_name !== where.full_name) return false
-        if (where.whatsapp_number?.in && !where.whatsapp_number.in.includes(p.whatsapp_number)) {
-          return false
-        }
-        return true
-      }) ?? null,
-    create: async ({ data }: any) => {
-      const row = { id: `p-${participants.length + 1}`, ...data }
-      participants.push(row)
-      return row
+    findMany: async ({ where }: any) => {
+      if (where?.qr_token?.in) return participants.filter((p) => where.qr_token.in.includes(p.qr_token))
+      return participants.filter((p) => {
+        if (where?.status?.in && !where.status.in.includes(p.status)) return false
+        return where?.OR?.some((filter: any) =>
+          filter.full_name === p.full_name && filter.whatsapp_number.in.includes(p.whatsapp_number)
+        ) ?? false
+      })
+    },
+    createMany: async ({ data }: any) => {
+      for (const item of data) participants.push({ id: `p-${participants.length + 1}`, ...item })
+      return { count: data.length }
     },
   },
   whatsAppDelivery: {
-    create: async ({ data }: any) => {
-      const row = { id: `d-${deliveries.length + 1}`, ...data }
-      deliveries.push(row)
-      return row
+    createMany: async ({ data }: any) => {
+      for (const item of data) deliveries.push({ id: `d-${deliveries.length + 1}`, ...item })
+      return { count: data.length }
     },
   },
   $executeRaw: async () => 1,

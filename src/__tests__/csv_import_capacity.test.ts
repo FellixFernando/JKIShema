@@ -23,6 +23,7 @@ jest.mock('@/lib/db', () => {
       update: jest.fn(),
       findMany: jest.fn(),
       create: jest.fn(),
+      createMany: jest.fn(),
       count: jest.fn(),
     },
     systemConfig: {
@@ -30,6 +31,7 @@ jest.mock('@/lib/db', () => {
     },
     whatsAppDelivery: {
       create: jest.fn(),
+      createMany: jest.fn(),
     },
     $executeRaw: jest.fn().mockResolvedValue(1),
     $transaction: jest.fn(async (callback) => {
@@ -45,11 +47,22 @@ describe('CSV Import Capacity & Serialization Suite', () => {
     ;(db.$executeRaw as jest.Mock).mockResolvedValue(1)
     ;(db.$transaction as jest.Mock).mockImplementation(async (cb) => cb(db))
     ;(db.participant.findFirst as jest.Mock).mockResolvedValue(null)
+    ;(db.participant.findMany as jest.Mock).mockImplementation(async ({ where }) => {
+      if (where?.qr_token?.in) {
+        const data = (db.participant.createMany as jest.Mock).mock.calls.at(-1)?.[0].data || []
+        return data.map((item: any) => ({ id: 'p-' + item.qr_token, ...item }))
+      }
+      return []
+    })
     ;(db.participant.create as jest.Mock).mockImplementation(async ({ data }) => ({
       id: 'p-' + Math.random().toString(36).substring(7),
       ...data,
       created_at: new Date(),
     }))
+    ;(db.participant.createMany as jest.Mock).mockImplementation(async ({ data }) => {
+      for (const item of data) await db.participant.create({ data: item })
+      return { count: data.length }
+    })
   })
 
   // 1. CSV import below capacity succeeds
@@ -165,12 +178,12 @@ P5,081200000005`
 
   // 8. Existing duplicate detection behavior is preserved
   it('skips participants that already exist in the database with status REGISTERED or CHECKED_IN', async () => {
-    ;(db.participant.findFirst as jest.Mock).mockResolvedValueOnce({
+    ;(db.participant.findMany as jest.Mock).mockResolvedValueOnce([{
       id: 'existing-id',
       full_name: 'Existing Person',
       whatsapp_number: '08123456789',
       status: 'REGISTERED',
-    })
+    }])
     ;(db.participant.count as jest.Mock).mockResolvedValue(100)
 
     const csv = `Nama Lengkap,Nomor WhatsApp
@@ -362,11 +375,17 @@ Invalid Prefix,+14155552671`
 
   // 18. Duplicate detection after normalization
   it('detects duplicates when CSV contains 08... and database contains canonical 628...', async () => {
-    ;(db.participant.findFirst as jest.Mock).mockImplementation(async ({ where }) => {
-      if (where.full_name === 'Existing User' && where.whatsapp_number.in.includes('6281234567890')) {
-        return { id: 'p-existing', full_name: 'Existing User' }
+    ;(db.participant.findMany as jest.Mock).mockImplementation(async ({ where }) => {
+      if (where?.qr_token?.in) {
+        const data = (db.participant.createMany as jest.Mock).mock.calls.at(-1)?.[0].data || []
+        return data.map((item: any) => ({ id: 'p-' + item.qr_token, ...item }))
       }
-      return null
+      if (where?.OR?.some((filter: any) =>
+        filter.full_name === 'Existing User' && filter.whatsapp_number.in.includes('6281234567890')
+      )) {
+        return [{ id: 'p-existing', full_name: 'Existing User', whatsapp_number: '6281234567890' }]
+      }
+      return []
     })
     ;(db.participant.count as jest.Mock).mockResolvedValue(50)
 

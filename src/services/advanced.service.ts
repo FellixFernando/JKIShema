@@ -196,15 +196,61 @@ export async function importParticipantsFromCSV(
 
   const dataLines = typeof options.limit === 'number' ? lines.slice(1, 1 + Math.max(0, options.limit)) : lines.slice(1)
 
+  // Parse and normalize before opening the transaction so slow client-side work
+  // cannot consume its lifetime. Only a constant number of bulk queries remains.
+  const skipped: CsvImportSkipped[] = []
+  const seenBatchKeys = new Set<string>()
+  const candidates: Array<{
+    line: number
+    full_name: string
+    whatsapp_number: string
+    church_status: any
+    church_branch: string | null
+  }> = []
+
+  for (let i = 0; i < dataLines.length; i++) {
+    const lineNumber = i + 2
+    const cols = parseCsvLine(dataLines[i])
+    if (cols.length < 2) continue
+
+    const full_name = cols[nameIdx]
+    const rawPhone = cols[phoneIdx]
+    if (!full_name || !rawPhone) continue
+
+    let normalizedPhone: string
+    try {
+      normalizedPhone = normalizeWhatsAppNumber(rawPhone)
+    } catch {
+      skipped.push({ line: lineNumber, reason: 'invalid phone number' })
+      continue
+    }
+
+    const batchKey = `${full_name.toLowerCase()}::${normalizedPhone}`
+    if (seenBatchKeys.has(batchKey)) {
+      skipped.push({ line: lineNumber, reason: 'duplicate name and phone number in file' })
+      continue
+    }
+    seenBatchKeys.add(batchKey)
+
+    const rawStatus = (cols[churchStatusIdx] || '').trim().toLowerCase()
+    candidates.push({
+      line: lineNumber,
+      full_name,
+      whatsapp_number: normalizedPhone,
+      church_status: rawStatus.startsWith('belum') ? 'TIDAK_BERGEREJA' : 'BERGEREJA',
+      church_branch: cols[churchBranchIdx] || null,
+    })
+  }
+
   const executeInTx = async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
     if (typeof db.$transaction === 'function') {
-      return db.$transaction(fn)
+      return db.$transaction(fn, { maxWait: 10_000, timeout: 120_000 })
     }
     return fn(db)
   }
 
   return executeInTx(async (tx) => {
-    // 1. Acquire transaction-level advisory lock shared with ONLINE and ON_SITE registration
+    // Serialize the duplicate/capacity check and writes with other registrations.
     if (typeof tx.$executeRaw === 'function') {
       try {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('venue_capacity_lock'))`
@@ -213,88 +259,43 @@ export async function importParticipantsFromCSV(
       }
     }
 
-    const skipped: CsvImportSkipped[] = []
-    const seenBatchKeys = new Set<string>()
+    const duplicateFilters = candidates.flatMap((item) => {
+      const legacyPhone = '08' + item.whatsapp_number.slice(3)
+      return [{ full_name: item.full_name, whatsapp_number: { in: [item.whatsapp_number, legacyPhone] } }]
+    })
+    const existingParticipants = duplicateFilters.length > 0
+      ? await tx.participant.findMany({
+          where: {
+            OR: duplicateFilters,
+            status: { in: ['REGISTERED', 'CHECKED_IN'] },
+          },
+          select: { full_name: true, whatsapp_number: true },
+        })
+      : []
+    const existingKeys = new Set(
+      existingParticipants.map((item: any) => `${item.full_name}::${normalizeWhatsAppNumber(item.whatsapp_number)}`)
+    )
+
     const seenPhones = new Set<string>()
-    const validNewParticipants: Array<{
-      full_name: string
-      whatsapp_number: string
-      church_status: any
-      church_branch: string | null
-      is_child: boolean
-    }> = []
-
-    // 2. Parse rows, map status/branch, infer children by shared phone, filter duplicates
-    for (let i = 0; i < dataLines.length; i++) {
-      const lineNumber = i + 2
-      const cols = parseCsvLine(dataLines[i])
-      if (cols.length < 2) continue
-
-      const full_name = cols[nameIdx]
-      const rawPhone = cols[phoneIdx]
-
-      if (!full_name || !rawPhone) continue
-
-      // E.164 Indonesian phone normalization (08..., 628..., +628...)
-      let normalizedPhone: string
-      try {
-        normalizedPhone = normalizeWhatsAppNumber(rawPhone)
-      } catch {
-        skipped.push({ line: lineNumber, reason: 'invalid phone number' })
-        continue
+    const validNewParticipants = candidates.flatMap((item) => {
+      const key = `${item.full_name}::${item.whatsapp_number}`
+      if (existingKeys.has(key)) {
+        skipped.push({ line: item.line, reason: 'duplicate name and phone number already registered' })
+        return []
       }
-
-      const batchKey = `${full_name.toLowerCase()}::${normalizedPhone}`
-      if (seenBatchKeys.has(batchKey)) {
-        skipped.push({ line: lineNumber, reason: 'duplicate name and phone number in file' })
-        continue
-      }
-
-      // Check duplicates against DB using both canonical E.164 and legacy 08... variants
-      const legacyPhone = '08' + normalizedPhone.slice(3)
-      const phoneVariants = [normalizedPhone, legacyPhone]
-
-      const existing = await tx.participant.findFirst({
-        where: {
-          full_name,
-          whatsapp_number: { in: phoneVariants },
-          status: { in: ['REGISTERED', 'CHECKED_IN'] },
-        },
-      })
-
-      if (existing) {
-        skipped.push({ line: lineNumber, reason: 'duplicate name and phone number already registered' })
-        continue
-      }
-
-      seenBatchKeys.add(batchKey)
 
       // First accepted row per phone is the registrant; later rows sharing it are children.
-      const isChild = seenPhones.has(normalizedPhone)
-      seenPhones.add(normalizedPhone)
-
-      const rawStatus = (cols[churchStatusIdx] || '').trim().toLowerCase()
-      const church_status = rawStatus.startsWith('belum') ? 'TIDAK_BERGEREJA' : 'BERGEREJA'
-
-      validNewParticipants.push({
-        full_name,
-        whatsapp_number: normalizedPhone,
-        church_status,
-        church_branch: cols[churchBranchIdx] || null,
-        is_child: isChild,
-      })
-    }
+      const isChild = seenPhones.has(item.whatsapp_number)
+      seenPhones.add(item.whatsapp_number)
+      return [{ ...item, is_child: isChild }]
+    })
 
     const skippedCount = skipped.length
-
-    // 3. Enforce the configured venue capacity
     const newParticipantCount = validNewParticipants.length
     if (newParticipantCount > 0) {
       const { totalCapacity } = await getRegistrationSettings(tx)
       const totalActiveCount = await tx.participant.count({
-        where: {
-          status: { in: ['REGISTERED', 'CHECKED_IN'] },
-        },
+        where: { status: { in: ['REGISTERED', 'CHECKED_IN'] } },
       })
 
       if (totalActiveCount + newParticipantCount > totalCapacity) {
@@ -310,43 +311,44 @@ export async function importParticipantsFromCSV(
       }
     }
 
-    if (dryRun) {
-      return { importedCount: validNewParticipants.length, skippedCount, skipped, dryRun }
+    if (dryRun || newParticipantCount === 0) {
+      return { importedCount: newParticipantCount, skippedCount, skipped, dryRun }
     }
 
-    // 4. Atomically persist participants and their pending WhatsApp delivery rows
-    let importedCount = 0
-    for (const item of validNewParticipants) {
-      const qr_token = crypto.randomUUID()
-      const participant = await tx.participant.create({
-        data: {
-          full_name: item.full_name,
-          whatsapp_number: item.whatsapp_number,
-          church_status: item.church_status,
-          church_branch: item.church_branch,
-          is_child: item.is_child,
-          is_wa_opt_in: true,
-          qr_token,
-          status: 'REGISTERED',
-          registration_type: 'ONLINE',
-          wa_delivery_status: 'PENDING',
-        },
-      })
+    const participantsToCreate = validNewParticipants.map((item) => ({
+      full_name: item.full_name,
+      whatsapp_number: item.whatsapp_number,
+      church_status: item.church_status,
+      church_branch: item.church_branch,
+      is_child: item.is_child,
+      is_wa_opt_in: true,
+      qr_token: crypto.randomUUID(),
+      status: 'REGISTERED',
+      registration_type: 'ONLINE',
+      wa_delivery_status: 'PENDING',
+    }))
 
-      await tx.whatsAppDelivery.create({
-        data: {
-          participant_id: participant.id,
-          participant_name: item.full_name,
-          qr_token_snapshot: qr_token,
-          recipient_phone: item.whatsapp_number,
-          status: 'PENDING',
-          total_attempts: 0,
-        },
-      })
+    await tx.participant.createMany({ data: participantsToCreate })
+    const createdParticipants = await tx.participant.findMany({
+      where: { qr_token: { in: participantsToCreate.map((item) => item.qr_token) } },
+      select: { id: true, full_name: true, whatsapp_number: true, qr_token: true },
+    })
 
-      importedCount++
+    if (createdParticipants.length !== participantsToCreate.length) {
+      throw new Error('Tidak dapat memverifikasi seluruh peserta hasil import CSV.')
     }
 
-    return { importedCount, skippedCount, skipped, dryRun }
+    await tx.whatsAppDelivery.createMany({
+      data: createdParticipants.map((participant: any) => ({
+        participant_id: participant.id,
+        participant_name: participant.full_name,
+        qr_token_snapshot: participant.qr_token,
+        recipient_phone: participant.whatsapp_number,
+        status: 'PENDING',
+        total_attempts: 0,
+      })),
+    })
+
+    return { importedCount: newParticipantCount, skippedCount, skipped, dryRun }
   })
 }

@@ -8,11 +8,11 @@ jest.mock('@/lib/db', () => {
       findFirst: jest.fn(),
       update: jest.fn(),
       findMany: jest.fn(),
-      create: jest.fn(),
+      createMany: jest.fn(),
       count: jest.fn(),
     },
     whatsAppDelivery: {
-      create: jest.fn(),
+      createMany: jest.fn(),
     },
     $executeRaw: jest.fn().mockResolvedValue(1),
     $transaction: jest.fn((callback) => callback(mockDb)),
@@ -28,6 +28,17 @@ describe('Advanced Admin Tools & RSVP Webhook', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     ;(cancelParticipant as jest.Mock).mockResolvedValue({ id: 'p1', status: 'CANCELLED' })
+    ;(db.participant.findMany as jest.Mock).mockImplementation(async ({ where }) => {
+      if (where?.qr_token?.in) {
+        return where.qr_token.in.map((qr_token: string, index: number) => ({
+          id: `p${index + 1}`,
+          qr_token,
+          full_name: index === 0 ? 'Budi Santoso' : 'Dewi Lestari',
+          whatsapp_number: index === 0 ? '628123456789' : '628129999888',
+        }))
+      }
+      return []
+    })
   })
 
   it('should cancel the named participant if RSVP reply is "Tidak Hadir"', async () => {
@@ -85,9 +96,7 @@ describe('Advanced Admin Tools & RSVP Webhook', () => {
   })
 
   it('should import valid CSV participants successfully', async () => {
-    ;(db.participant.findFirst as jest.Mock).mockResolvedValue(null)
     ;(db.participant.count as jest.Mock).mockResolvedValue(100)
-    ;(db.participant.create as jest.Mock).mockResolvedValue({ id: 'p1' })
 
     const csv = `Nama Lengkap,Nomor WhatsApp,Status Bergereja,Cabang,Anak
 Budi Santoso,08123456789,BERGEREJA,Pusat,Tidak
@@ -96,11 +105,17 @@ Dewi Lestari,08129999888,TIDAK_BERGEREJA,,Tidak`
     const result = await importParticipantsFromCSV(csv)
     expect(result.importedCount).toBe(2)
     expect(result.skippedCount).toBe(0)
-    expect(db.participant.create).toHaveBeenCalledTimes(2)
+    expect(db.participant.createMany).toHaveBeenCalledTimes(1)
+    expect((db.participant.createMany as jest.Mock).mock.calls[0][0].data).toHaveLength(2)
+    expect(db.whatsAppDelivery.createMany).toHaveBeenCalledTimes(1)
   })
 
   it('should skip duplicate rows in CSV import', async () => {
-    ;(db.participant.findFirst as jest.Mock).mockResolvedValueOnce({ id: 'p-existing' })
+    ;(db.participant.findMany as jest.Mock).mockResolvedValueOnce([{
+      id: 'p-existing',
+      full_name: 'Budi Santoso',
+      whatsapp_number: '628123456789',
+    }])
     ;(db.participant.count as jest.Mock).mockResolvedValue(100)
 
     const csv = `Nama Lengkap,Nomor WhatsApp,Status Bergereja,Cabang,Anak
@@ -109,6 +124,6 @@ Budi Santoso,08123456789,BERGEREJA,Pusat,Tidak`
     const result = await importParticipantsFromCSV(csv)
     expect(result.importedCount).toBe(0)
     expect(result.skippedCount).toBe(1)
-    expect(db.participant.create).not.toHaveBeenCalled()
+    expect(db.participant.createMany).not.toHaveBeenCalled()
   })
 })
