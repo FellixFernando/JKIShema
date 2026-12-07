@@ -48,6 +48,15 @@ interface Participant {
   delivery?: ParticipantDelivery | null
 }
 
+interface ImportProgress {
+  fileName: string
+  totalRows: number
+  status: 'processing' | 'success' | 'error'
+  importedCount: number
+  skippedCount: number
+  error?: string
+}
+
 export default function AdminDashboardPage() {
   const [stats, setStats] = useState<Stats | null>(null)
   const [participants, setParticipants] = useState<Participant[]>([])
@@ -58,6 +67,7 @@ export default function AdminDashboardPage() {
   const [isOnSiteModalOpen, setIsOnSiteModalOpen] = useState(false)
   const [loading, setLoading] = useState(true)
   const [actionMsg, setActionMsg] = useState('')
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const reqIdRef = useRef(0)
 
@@ -228,9 +238,17 @@ export default function AdminDashboardPage() {
 
   const handleImportCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (!file) return
+    if (!file || importProgress?.status === 'processing') return
 
     const text = await file.text()
+    const totalRows = text.split(/\r?\n/).filter((line) => line.trim() !== '').length - 1
+    setImportProgress({
+      fileName: file.name,
+      totalRows: Math.max(0, totalRows),
+      status: 'processing',
+      importedCount: 0,
+      skippedCount: 0,
+    })
 
     try {
       const res = await fetch('/api/admin/import', {
@@ -241,15 +259,24 @@ export default function AdminDashboardPage() {
 
       const data = await res.json()
       if (res.ok) {
-        setActionMsg(`✓ Import Berhasil! ${data.importedCount} peserta diimpor, ${data.skippedCount} duplikat dilewati.`)
-        fetchStats()
-        fetchParticipants()
-        setTimeout(() => setActionMsg(''), 5000)
+        setImportProgress({
+          fileName: file.name,
+          totalRows: Math.max(0, totalRows),
+          status: 'success',
+          importedCount: data.importedCount,
+          skippedCount: data.skippedCount,
+        })
+        setActionMsg(`✓ Import Berhasil! ${data.importedCount} peserta diimpor, ${data.skippedCount} baris dilewati.`)
+        await Promise.all([fetchStats(), fetchParticipants()])
       } else {
-        alert(`Gagal Import: ${data.error}`)
+        setImportProgress((current) => current ? { ...current, status: 'error', error: data.error } : null)
       }
     } catch (err: any) {
-      alert(`Error: ${err.message}`)
+      setImportProgress((current) => current ? {
+        ...current,
+        status: 'error',
+        error: err.message || 'Terjadi kesalahan sistem saat import CSV.',
+      } : null)
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = ''
     }
@@ -459,6 +486,57 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
+        {/* CSV import remains atomic, so exact counts appear when the batch completes. */}
+        {importProgress && (
+          <section aria-label="Progres Import CSV" className="bg-slate-800 border border-slate-700 rounded-3xl p-5 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold text-white">Progres Import CSV</h2>
+                <p className="text-xs text-slate-400 truncate mt-1">{importProgress.fileName}</p>
+              </div>
+              {importProgress.status !== 'processing' && (
+                <button
+                  type="button"
+                  aria-label="Tutup progres import"
+                  onClick={() => setImportProgress(null)}
+                  className="text-slate-400 hover:text-white text-lg leading-none"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
+            {importProgress.status === 'processing' ? (
+              <div role="status" aria-live="polite" className="space-y-3">
+                <div className="flex justify-between gap-3 text-xs">
+                  <span className="text-indigo-300 font-semibold">Memvalidasi dan mengimpor {importProgress.totalRows} baris...</span>
+                  <span className="text-slate-400">{importProgress.totalRows} tersisa</span>
+                </div>
+                <div className="h-2.5 overflow-hidden rounded-full bg-slate-700">
+                  <div className="h-full w-1/3 rounded-full bg-indigo-500 animate-pulse" />
+                </div>
+                <p className="text-xs text-slate-400">Mohon tetap di halaman ini. Jumlah peserta akan ditampilkan setelah seluruh batch selesai.</p>
+              </div>
+            ) : importProgress.status === 'success' ? (
+              <div role="status" aria-live="polite" className="space-y-4">
+                <p className="text-sm font-semibold text-emerald-400">✓ Import selesai — tidak ada baris yang tersisa.</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="bg-slate-900 rounded-xl p-3"><p className="text-xs text-slate-400">Total baris</p><p className="text-xl font-black">{importProgress.totalRows}</p></div>
+                  <div className="bg-slate-900 rounded-xl p-3"><p className="text-xs text-emerald-400">Berhasil diimpor</p><p className="text-xl font-black text-emerald-400">{importProgress.importedCount}</p></div>
+                  <div className="bg-slate-900 rounded-xl p-3"><p className="text-xs text-amber-400">Dilewati</p><p className="text-xl font-black text-amber-400">{importProgress.skippedCount}</p></div>
+                  <div className="bg-slate-900 rounded-xl p-3"><p className="text-xs text-indigo-400">Antrean WhatsApp</p><p className="text-xl font-black text-indigo-400">{importProgress.importedCount}</p></div>
+                </div>
+                <p className="text-xs text-slate-400">Baris yang dilewati mencakup duplikat dan nomor tidak valid.</p>
+              </div>
+            ) : (
+              <div role="alert" className="bg-rose-950/40 border border-rose-800 rounded-xl p-3">
+                <p className="text-sm font-semibold text-rose-400">Import gagal — tidak ada peserta baru yang disimpan.</p>
+                <p className="text-xs text-rose-200 mt-1">{importProgress.error}</p>
+              </div>
+            )}
+          </section>
+        )}
+
         {/* Section 3: Data Table Section */}
         <div className="bg-slate-800 border border-slate-700 rounded-3xl p-4 sm:p-6 space-y-6 shadow-xl">
           {/* Controls / Actions / Filters Toolbar */}
@@ -482,13 +560,15 @@ export default function AdminDashboardPage() {
 
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 h-9"
+                disabled={importProgress?.status === 'processing'}
+                className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold px-3.5 py-2 rounded-xl transition flex items-center gap-1.5 h-9"
               >
-                📤 Import CSV
+                {importProgress?.status === 'processing' ? '⏳ Mengimpor...' : '📤 Import CSV'}
               </button>
               <input
                 ref={fileInputRef}
                 type="file"
+                aria-label="Pilih file CSV untuk diimpor"
                 accept=".csv"
                 className="hidden"
                 onChange={handleImportCSV}
